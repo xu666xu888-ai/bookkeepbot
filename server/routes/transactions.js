@@ -2,75 +2,30 @@ const express = require('express');
 const db = require('../db');
 const { authMiddleware } = require('../middleware/auth');
 const { triggerBackup } = require('../services/sheetsBackup');
+const { sendError } = require('../errors');
 
 const router = express.Router();
 
 // 所有路由需要認證
 router.use(authMiddleware);
 
+function getIdempotencyKey(req) {
+    const key = req.get('Idempotency-Key');
+    if (!key) return null;
+    const normalized = String(key).trim();
+    return /^[a-zA-Z0-9:_-]{8,128}$/.test(normalized) ? normalized : null;
+}
+
 /**
  * GET /api/transactions
  * 查詢參數: search, account_id, category_id, date_from, date_to, page, limit
  */
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
     try {
-        const {
-            search, account_id, category_id,
-            date_from, date_to,
-            page = 1, limit = 50
-        } = req.query;
-
-        let where = [];
-        let params = {};
-
-        if (search) {
-            where.push("(t.item LIKE @search OR t.description LIKE @search)");
-            params.search = `%${search}%`;
-        }
-        if (account_id) {
-            where.push("t.account_id = @account_id");
-            params.account_id = Number(account_id);
-        }
-        if (category_id) {
-            where.push("t.category_id = @category_id");
-            params.category_id = Number(category_id);
-        }
-        if (date_from) {
-            where.push("t.date >= @date_from");
-            params.date_from = date_from;
-        }
-        if (date_to) {
-            where.push("t.date <= @date_to");
-            params.date_to = date_to;
-        }
-
-        const whereClause = where.length ? 'WHERE ' + where.join(' AND ') : '';
-        const offset = (Number(page) - 1) * Number(limit);
-
-        // 取得總數
-        const countRow = db.prepare(`
-      SELECT COUNT(*) as total FROM transactions t ${whereClause}
-    `).get(params);
-
-        // 取得資料（含帳戶、分類名稱）
-        const rows = db.prepare(`
-      SELECT t.*, a.name as account_name, c.name as category_name
-      FROM transactions t
-      LEFT JOIN accounts a ON t.account_id = a.id
-      LEFT JOIN categories c ON t.category_id = c.id
-      ${whereClause}
-      ORDER BY t.date DESC, t.time DESC, t.id DESC
-      LIMIT @limit OFFSET @offset
-    `).all({ ...params, limit: Number(limit), offset });
-
-        res.json({
-            data: rows,
-            total: countRow.total,
-            page: Number(page),
-            limit: Number(limit)
-        });
+        const result = await db.listTransactions(req.query);
+        res.json(result);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendError(res, err);
     }
 });
 
@@ -78,7 +33,7 @@ router.get('/', (req, res) => {
  * POST /api/transactions
  * Body: { date, time, item, amount, description, account_id, category_id }
  */
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
     try {
         const { date, time, item, amount, type, description, account_id, category_id } = req.body;
 
@@ -100,54 +55,44 @@ router.post('/', (req, res) => {
             return res.status(400).json({ error: '時間格式錯誤，請使用 HH:mm' });
         }
 
-        const stmt = db.prepare(`
-      INSERT INTO transactions (date, time, item, amount, type, description, account_id, category_id)
-      VALUES (@date, @time, @item, @amount, @type, @description, @account_id, @category_id)
-    `);
-
-        const result = stmt.run({
+        const idempotencyKey = getIdempotencyKey(req);
+        const result = await db.createTransaction({
             date, time, item,
             amount: parsedAmount,
             type: type || 'expense',
             description: description || '',
             account_id: Number(account_id),
-            category_id: category_id ? Number(category_id) : null
+            category_id: category_id ? Number(category_id) : null,
+        }, {
+            idempotencyKey,
+            method: req.method,
+            path: req.baseUrl + req.route.path,
         });
 
-        const newRow = db.prepare(`
-      SELECT t.*, a.name as account_name, c.name as category_name
-      FROM transactions t
-      LEFT JOIN accounts a ON t.account_id = a.id
-      LEFT JOIN categories c ON t.category_id = c.id
-      WHERE t.id = ?
-    `).get(result.lastInsertRowid);
+        if (result.replay) {
+            res.set('X-Idempotent-Replay', 'true');
+            return res.status(result.status_code).json(result.body);
+        }
 
-        res.status(201).json(newRow);
-        triggerBackup();
+        await triggerBackup();
+        res.status(201).json(result.row);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendError(res, err);
     }
 });
 
 /**
  * PUT /api/transactions/:id
  */
-router.put('/:id', (req, res) => {
+router.put('/:id', async (req, res) => {
     try {
         const { id } = req.params;
         const { date, time, item, amount, type, description, account_id, category_id } = req.body;
 
-        const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+        const existing = await db.getTransactionById(id);
         if (!existing) {
             return res.status(404).json({ error: '交易記錄不存在' });
         }
-
-        const stmt = db.prepare(`
-      UPDATE transactions SET
-        date = @date, time = @time, item = @item, amount = @amount, type = @type,
-        description = @description, account_id = @account_id, category_id = @category_id
-      WHERE id = @id
-    `);
 
         // F-03: PUT 輸入校驗
         if (amount !== undefined) {
@@ -166,49 +111,33 @@ router.put('/:id', (req, res) => {
             return res.status(400).json({ error: '時間格式錯誤' });
         }
 
-        stmt.run({
-            id: Number(id),
-            date: date || existing.date,
-            time: time || existing.time,
-            item: item || existing.item,
-            amount: amount !== undefined ? Math.abs(Number(amount)) : existing.amount,
-            type: type || existing.type || 'expense',
-            description: description !== undefined ? description : existing.description,
-            account_id: account_id ? Number(account_id) : existing.account_id,
-            category_id: category_id !== undefined ? (category_id ? Number(category_id) : null) : existing.category_id
+        const updated = await db.updateTransaction(id, {
+            date, time, item, amount, type, description, account_id, category_id,
         });
 
-        const updated = db.prepare(`
-      SELECT t.*, a.name as account_name, c.name as category_name
-      FROM transactions t
-      LEFT JOIN accounts a ON t.account_id = a.id
-      LEFT JOIN categories c ON t.category_id = c.id
-      WHERE t.id = ?
-    `).get(id);
-
+        await triggerBackup();
         res.json(updated);
-        triggerBackup();
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendError(res, err);
     }
 });
 
 /**
  * DELETE /api/transactions/:id
  */
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
     try {
         const { id } = req.params;
-        const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+        const existing = await db.getTransactionById(id);
         if (!existing) {
             return res.status(404).json({ error: '交易記錄不存在' });
         }
 
-        db.prepare('DELETE FROM transactions WHERE id = ?').run(id);
+        await db.deleteTransaction(id);
+        await triggerBackup();
         res.json({ message: '已刪除', id: Number(id) });
-        triggerBackup();
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendError(res, err);
     }
 });
 

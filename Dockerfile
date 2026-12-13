@@ -1,9 +1,9 @@
 # ===== Build Stage =====
-FROM node:20-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
-# 安裝根依賴
+# 安裝根依賴（production 不需要 better-sqlite3，SQLite 僅用於 migration CLI/測試）
 COPY package*.json ./
 RUN npm ci --omit=dev
 
@@ -14,7 +14,8 @@ COPY client/ ./client/
 RUN cd client && npm run build
 
 # ===== Production Stage =====
-FROM node:20-alpine
+FROM node:24-alpine
+RUN apk add --no-cache tzdata
 
 WORKDIR /app
 
@@ -24,13 +25,12 @@ COPY --from=builder /app/client/dist ./client/dist
 COPY server/ ./server/
 COPY package.json .
 
-# 建立資料目錄（GCS FUSE 掛載點）
-RUN mkdir -p /mnt/data
-
 ENV NODE_ENV=production
 ENV PORT=8080
-ENV DB_PATH=/mnt/data
 ENV GOOGLE_SHEET_ID=1rmKO-GdCX8XnVZTYyPMXdH-1UOhbJCc7E8XouEcb7IQ
+# Firestore 連線設定必須由執行環境提供（Cloud Run env），缺少時服務會 fail closed：
+#   FIRESTORE_PROJECT_ID（或 GOOGLE_CLOUD_PROJECT）
+# 不再需要 DB_PATH 或 /mnt/data GCS FUSE 掛載。
 
 EXPOSE 8080
 

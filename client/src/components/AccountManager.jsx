@@ -97,7 +97,7 @@ export default function AccountManager({ accounts, onUpdate, onClose }) {
                                     <>
                                         <span className="flex-1 text-sm font-medium">{a.name}</span>
                                         <span className="text-xs text-text-dim tabular-nums">
-                                            ${Math.abs(a.balance || 0).toLocaleString()}
+                                            {(a.balance || 0) >= 0 ? '' : '-'}${Math.abs(a.balance || 0).toLocaleString()}
                                         </span>
                                         <button
                                             onClick={() => { setEditingId(a.id); setEditName(a.name); }}

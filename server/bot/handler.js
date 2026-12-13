@@ -1,5 +1,3 @@
-const db = require('../db');
-
 const BOT_TOKEN = process.env.BOT_ACCESS_TOKEN;
 if (!BOT_TOKEN) console.warn('⚠️ BOT_ACCESS_TOKEN 未設定，Bot 認證功能將無法使用');
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;

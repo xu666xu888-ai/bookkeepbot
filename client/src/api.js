@@ -29,16 +29,20 @@ export function logout() {
 }
 
 async function request(path, options = {}) {
+    const { idempotencyKey, ...fetchOptions } = options;
     const headers = {
         'Content-Type': 'application/json',
-        ...(options.headers || {})
+        ...(fetchOptions.headers || {})
     };
 
     if (token) {
         headers['Authorization'] = `Bearer ${token}`;
     }
+    if (idempotencyKey) {
+        headers['Idempotency-Key'] = idempotencyKey;
+    }
 
-    const res = await fetch(path, { ...options, headers });
+    const res = await fetch(path, { ...fetchOptions, headers });
 
     // 滑動視窗：讀取新 Token
     const newToken = res.headers.get('X-New-Token');
@@ -53,13 +57,23 @@ async function request(path, options = {}) {
         throw new Error('未授權');
     }
 
-    const data = await res.json();
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const payload = isJson ? await res.json() : await res.text();
 
     if (!res.ok) {
-        throw new Error(data.error || '請求失敗');
+        const message = isJson
+            ? (payload.error || '請求失敗')
+            : (typeof payload === 'string' && payload.trim() ? payload.trim() : `請求失敗 (${res.status})`);
+        const error = new Error(message);
+        error.status = res.status;
+        // 5xx 可能發生在 commit 後，必須保留原 key。
+        // 網路層錯誤不會有此標記，呼叫端必須沿用同一個 key 重試。
+        error.definitive = res.status >= 400 && res.status < 500;
+        throw error;
     }
 
-    return data;
+    return payload;
 }
 
 // === Auth ===
@@ -79,9 +93,10 @@ export const api = {
         const qs = new URLSearchParams(params).toString();
         return request(`/api/transactions${qs ? '?' + qs : ''}`);
     },
-    createTransaction: (data) => request('/api/transactions', {
+    createTransaction: (data, options = {}) => request('/api/transactions', {
         method: 'POST',
-        body: JSON.stringify(data)
+        body: JSON.stringify(data),
+        idempotencyKey: options.idempotencyKey,
     }),
     updateTransaction: (id, data) => request(`/api/transactions/${id}`, {
         method: 'PUT',

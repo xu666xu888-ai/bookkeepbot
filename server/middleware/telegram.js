@@ -39,17 +39,13 @@ function validateInitData(initData, botToken) {
             .digest('hex');
 
         if (checkHash !== hash) {
-            console.log('❌ initData HMAC 不匹配');
-            console.log('  expected:', hash);
-            console.log('  computed:', checkHash);
-            console.log('  dataCheckString:', dataCheckString.substring(0, 100));
             return { valid: false, user: null };
         }
 
         // 檢查 auth_date 是否過期（24 小時內有效）
         const authDate = Number(params.get('auth_date'));
         const age = Date.now() / 1000 - authDate;
-        if (age > 86400) {
+        if (!Number.isFinite(authDate) || authDate <= 0 || age < -60 || age > 86400) {
             console.log(`❌ initData 已過期: ${age}s`);
             return { valid: false, user: null };
         }
@@ -58,7 +54,7 @@ function validateInitData(initData, botToken) {
         const userStr = params.get('user');
         const user = userStr ? JSON.parse(userStr) : null;
 
-        console.log('✅ initData 驗證成功, user:', user?.first_name);
+
         return { valid: true, user };
     } catch (err) {
         console.error('validateInitData error:', err);

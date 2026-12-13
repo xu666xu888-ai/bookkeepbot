@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import ActionSheet from './ActionSheet';
+import { createBatchItems, pendingIndices, withStatus, batchProgress } from '../batch';
 
 export default function TransactionForm({ accounts, categories, transaction, onSave, onDelete, onClose }) {
     const now = new Date();
@@ -28,26 +29,45 @@ export default function TransactionForm({ accounts, categories, transaction, onS
     // Bottom Sheet 狀態
     const [showAccountSheet, setShowAccountSheet] = useState(false);
     const [showCategorySheet, setShowCategorySheet] = useState(false);
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    const [submitError, setSubmitError] = useState('');
+    const [uncertain, setUncertain] = useState(false);
+    // 同一筆草稿在「不確定是否成功」的重試中必須沿用同一個 key，
+    // 避免網路逾時後重送造成重複記帳。
+    const [submitKey, setSubmitKey] = useState(() => crypto.randomUUID());
 
-    const update = (key, value) => setForm(f => ({ ...f, [key]: value }));
+    const update = (key, value) => { if (!uncertain && !isSubmitting) setForm(f => ({ ...f, [key]: value })); };
 
-    const handleSubmit = (e) => {
+    const handleSubmit = async (e) => {
         e.preventDefault();
-        if (!form.item || !form.amount || !form.account_id) return;
+        if (isSubmitting || !form.item || !form.amount || !form.account_id) return;
 
         let amount = Math.abs(parseFloat(form.amount));
-
-        onSave({
-            date: form.date, time: form.time, item: form.item,
-            amount, type: form.type, description: form.description,
-            account_id: Number(form.account_id),
-            category_id: form.category_id ? Number(form.category_id) : null,
-        });
+        setSubmitError('');
+        setIsSubmitting(true);
+        try {
+            await onSave({
+                date: form.date, time: form.time, item: form.item,
+                amount, type: form.type, description: form.description,
+                account_id: Number(form.account_id),
+                category_id: form.category_id ? Number(form.category_id) : null,
+            }, { idempotencyKey: submitKey });
+            // 成功（或伺服器明確重播）→ 下一筆使用新的 key
+            setSubmitKey(crypto.randomUUID());
+            setUncertain(false);
+        } catch (err) {
+            setSubmitError(err.message || '儲存失敗');
+            // 只有「已收到伺服器回應」才算確定失敗；網路錯誤保留同一 key 供重試
+            if (err.definitive) { setSubmitKey(crypto.randomUUID()); setUncertain(false); }
+            else { setUncertain(true); setSubmitError('結果尚未確認，請按儲存重試原本這筆資料'); }
+        } finally {
+            setIsSubmitting(false);
+        }
     };
 
     const handleAiParse = async (e) => {
         e?.preventDefault();
-        if (!aiText.trim()) return;
+        if (!aiText.trim() || uncertain || isSubmitting) return;
 
         setAiLoading(true);
         setAiError('');
@@ -62,8 +82,9 @@ export default function TransactionForm({ accounts, categories, transaction, onS
             }
 
             if (transactions.length === 1) {
-                // 單筆：直接填入表單
+                // 單筆：直接填入表單（新的草稿 → 新的 idempotency key）
                 const tx = transactions[0];
+                setSubmitKey(crypto.randomUUID());
                 setForm({
                     item: tx.item,
                     amount: String(tx.amount),
@@ -76,8 +97,10 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                 });
                 setAiText('');
             } else {
-                // 多筆：顯示預覽列表
-                setAiResults(transactions);
+                // 多筆：顯示預覽列表，每筆先配發穩定的 idempotency key
+                setAiResults(createBatchItems(transactions.map(tx => ({
+                    ...tx, date: tx.date || todayStr, time: tx.time || timeStr
+                }))));
             }
         } catch (err) {
             setAiError(err.message || '解析失敗');
@@ -87,37 +110,67 @@ export default function TransactionForm({ accounts, categories, transaction, onS
     };
 
     const handleBatchSave = async () => {
-        if (!aiResults) return;
-        for (const tx of aiResults) {
-            let amount = Math.abs(tx.amount);
-            await onSave({
-                date: tx.date || todayStr,
-                time: tx.time || timeStr,
-                item: tx.item,
-                amount,
-                type: tx.isIncome ? 'income' : 'expense',
-                description: tx.description || '',
-                account_id: Number(tx.account_id || accounts[0]?.id),
-                category_id: tx.category_id ? Number(tx.category_id) : null,
-            });
+        if (isSubmitting || !aiResults) return;
+        setSubmitError('');
+        setIsSubmitting(true);
+
+        let items = aiResults;
+        // 只送尚未成功的索引；已成功的項目不重送
+        for (const i of pendingIndices(items)) {
+            const tx = items[i];
+            const amount = Math.abs(tx.amount);
+            try {
+                await onSave({
+                    date: tx.date || todayStr,
+                    time: tx.time || timeStr,
+                    item: tx.item,
+                    amount,
+                    type: tx.isIncome ? 'income' : 'expense',
+                    description: tx.description || '',
+                    account_id: Number(tx.account_id || accounts[0]?.id),
+                    category_id: tx.category_id ? Number(tx.category_id) : null,
+                }, { idempotencyKey: tx._key, batch: true });
+                items = withStatus(items, i, 'success');
+                setAiResults(items);
+            } catch (err) {
+                items = withStatus(items, i, 'error', err.message || '儲存失敗');
+                setAiResults(items);
+                setSubmitError('部分項目未儲存，已成功的項目不會重送；可再次點擊重試失敗項目');
+                setIsSubmitting(false);
+                return;
+            }
         }
+
+        // 全數成功才關閉預覽
         setAiResults(null);
         setAiText('');
+        setIsSubmitting(false);
     };
 
     const handleBackdrop = (e) => {
         if (e.target === e.currentTarget) onClose();
     };
 
-    const handleDelete = () => {
+    const handleDelete = async () => {
+        if (isSubmitting) return;
         if (transaction && onDelete) {
-            onDelete(transaction.id);
+            setSubmitError('');
+            setIsSubmitting(true);
+            try {
+                await onDelete(transaction.id);
+            } catch (err) {
+                setSubmitError(err.message || '刪除失敗');
+            } finally {
+                setIsSubmitting(false);
+            }
         }
     };
 
     // 找分類名稱
     const getCategoryName = (id) => categories.find(c => c.id === Number(id))?.name || '';
     const getAccountName = (id) => accounts.find(a => a.id === Number(id))?.name || '';
+
+    const { pending: batchPending, done: batchDone } = batchProgress(aiResults || []);
 
     return (
         <div
@@ -148,7 +201,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 value={aiText}
                                 onChange={e => setAiText(e.target.value)}
                                 placeholder="✨ 試試「早餐 50」或「房租28000 電費2000」"
-                                disabled={aiLoading}
+                                disabled={aiLoading || uncertain || isSubmitting}
                                 className="flex-1 bg-accent/5 border border-accent/20 rounded-xl px-4 py-3 text-sm
                                  placeholder:text-text-dim/40
                                  focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent-glow
@@ -156,7 +209,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                             />
                             <button
                                 type="submit"
-                                disabled={aiLoading || !aiText.trim()}
+                                disabled={aiLoading || uncertain || isSubmitting || !aiText.trim()}
                                 className="px-4 py-3 bg-accent text-white text-sm rounded-xl
                                  hover:bg-accent-hover active:scale-[0.98] transition-all
                                  disabled:opacity-50 flex-shrink-0"
@@ -182,23 +235,32 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                             <p className="text-[10px] text-text-dim">
                                                 {getCategoryName(tx.category_id) || '無分類'} · {getAccountName(tx.account_id)}
                                             </p>
+                                            {tx._error && <p className="text-[10px] text-expense">{tx._error}</p>}
                                         </div>
-                                        <p className={`text-sm font-semibold tabular-nums ${tx.isIncome ? 'text-income' : 'text-expense'}`}>
-                                            {tx.isIncome ? '+' : '-'}${Math.abs(tx.amount).toLocaleString()}
-                                        </p>
+                                        <div className="flex items-center gap-2">
+                                            {tx._status === 'success' && <span className="text-[10px] text-income">✓</span>}
+                                            {tx._status === 'error' && <span className="text-[10px] text-expense">✗</span>}
+                                            <p className={`text-sm font-semibold tabular-nums ${tx.isIncome ? 'text-income' : 'text-expense'}`}>
+                                                {tx.isIncome ? '+' : '-'}${Math.abs(tx.amount).toLocaleString()}
+                                            </p>
+                                        </div>
                                     </div>
                                 ))}
                                 <div className="flex gap-2 pt-1">
                                     <button
                                         onClick={() => setAiResults(null)}
+                                        disabled={isSubmitting}
                                         className="flex-1 py-2 text-xs rounded-lg bg-surface-2 text-text-dim
-                                         active:scale-[0.98] transition-all"
+                                         active:scale-[0.98] transition-all disabled:opacity-50"
                                     >取消</button>
                                     <button
                                         onClick={handleBatchSave}
+                                        disabled={isSubmitting}
                                         className="flex-1 py-2 text-xs rounded-lg bg-accent text-white
-                                         active:scale-[0.98] transition-all"
-                                    >全部儲存 ({aiResults.length} 筆)</button>
+                                         active:scale-[0.98] transition-all disabled:opacity-50"
+                                    >{batchDone > 0
+                                            ? `重試未完成 (${batchPending} 筆)`
+                                            : `全部儲存 (${aiResults.length} 筆)`}</button>
                                 </div>
                             </div>
                         )}
@@ -217,6 +279,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                 {/* 手動表單（多筆預覽時隱藏） */}
                 {!aiResults && (
                     <form onSubmit={handleSubmit} className="px-5 pb-6 space-y-4">
+                        <fieldset disabled={isSubmitting || uncertain} className="contents">
                         {/* 收入/支出 切換 */}
                         <div className="flex rounded-xl overflow-hidden bg-surface p-1 gap-1">
                             <button
@@ -266,7 +329,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                             <div className="relative">
                                 <label className="text-xs text-text-dim mb-1.5 block">帳戶</label>
                                 <div
-                                    onClick={() => setShowAccountSheet(true)}
+                                    onClick={() => { if (!uncertain && !isSubmitting) setShowAccountSheet(true); }}
                                     className="w-full bg-[#1c1c1e] text-white border border-border rounded-xl px-3 py-3 text-sm
                                        flex items-center justify-between active:scale-[0.98] transition-all cursor-pointer select-none"
                                 >
@@ -279,7 +342,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                             <div className="relative">
                                 <label className="text-xs text-text-dim mb-1.5 block">分類</label>
                                 <div
-                                    onClick={() => setShowCategorySheet(true)}
+                                    onClick={() => { if (!uncertain && !isSubmitting) setShowCategorySheet(true); }}
                                     className="w-full bg-[#1c1c1e] text-white border border-border rounded-xl px-3 py-3 text-sm
                                        flex items-center justify-between active:scale-[0.98] transition-all cursor-pointer select-none"
                                 >
@@ -325,21 +388,24 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                             />
                         </div>
 
+                        </fieldset>
                         {/* 按鈕 */}
                         <div className="flex gap-3 pt-1">
                             {transaction && (
                                 <button
-                                    type="button" onClick={handleDelete}
+                                    type="button" onClick={handleDelete} disabled={isSubmitting}
                                     className="px-5 py-3 text-sm rounded-xl bg-expense-bg text-expense
-                                     active:scale-[0.98] transition-all"
+                                     active:scale-[0.98] transition-all disabled:opacity-50"
                                 >刪除</button>
                             )}
                             <button
                                 type="submit"
+                                disabled={isSubmitting}
                                 className="flex-1 py-3 bg-accent hover:bg-accent-hover text-white font-medium
-                               rounded-xl transition-all active:scale-[0.98]"
-                            >{transaction ? '更新' : '儲存'}</button>
+                               rounded-xl transition-all active:scale-[0.98] disabled:opacity-50"
+                            >{isSubmitting ? '處理中...' : (transaction ? '更新' : '儲存')}</button>
                         </div>
+                        {submitError && <p className="text-xs text-expense">{submitError}</p>}
                     </form>
                 )}
             </div>
