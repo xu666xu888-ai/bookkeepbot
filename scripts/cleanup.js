@@ -1,7 +1,12 @@
 /**
- * 清理舊範例數據，只保留用戶匯入的數據
+ * 清理舊範例數據，只保留用戶匯入的數據（本機 SQLite 維護工具）
  */
-const db = require('../server/db');
+const Database = require('better-sqlite3');
+const path = require('path');
+
+const DB_FILE = path.join(process.env.DB_PATH || './data', 'expense.db');
+const db = new Database(DB_FILE);
+db.pragma('foreign_keys = ON');
 
 const keepCategories = ['公積金', '房租押金', '薪水津貼', '加油費', '電費', '水費', '送禮', '其他', '雜支'];
 

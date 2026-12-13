@@ -21,7 +21,7 @@ const BOT_ACCESS_TOKEN = process.env.BOT_ACCESS_TOKEN;
  * 3. 若帶 accessToken → 驗證並授權
  * 4. 回傳狀態：need_token / need_totp
  */
-router.post('/telegram', (req, res) => {
+router.post('/telegram', async (req, res) => {
     const { initData, accessToken } = req.body;
 
     if (!TELEGRAM_TOKEN) {
@@ -60,7 +60,12 @@ router.post('/telegram', (req, res) => {
 
 
     // 2. 查詢用戶授權狀態
-    let dbUser = db.prepare('SELECT * FROM bot_users WHERE chat_id = ?').get(chatId);
+    let dbUser;
+    try {
+        dbUser = await db.getBotUser(chatId);
+    } catch (err) {
+        return res.status(503).json({ error: '資料庫暫時無法使用' });
+    }
 
     // 3. 若帶 accessToken → 驗證並授權
     if (accessToken) {
@@ -73,15 +78,11 @@ router.post('/telegram', (req, res) => {
         }
 
         // 授權用戶
-        const now = new Date().toISOString();
-        if (dbUser) {
-            db.prepare('UPDATE bot_users SET authorized = 1, authorized_at = ? WHERE chat_id = ?')
-                .run(now, chatId);
-        } else {
-            db.prepare('INSERT INTO bot_users (chat_id, authorized, authorized_at) VALUES (?, 1, ?)')
-                .run(chatId, now);
+        try {
+            dbUser = await db.authorizeBotUser(chatId);
+        } catch (err) {
+            return res.status(503).json({ error: '資料庫暫時無法使用' });
         }
-        dbUser = { chat_id: chatId, authorized: 1 };
     }
 
     // 4. 檢查授權狀態

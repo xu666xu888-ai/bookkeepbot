@@ -8,8 +8,11 @@ const MAX_ATTEMPTS = 5;
 const LOCK_DURATION = 15 * 60 * 1000; // 15 分鐘
 
 function loginRateLimit(req, res, next) {
-    const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.ip;
-    const record = attempts.get(ip);
+    const ip = req.ip;
+    let record = attempts.get(ip);
+    if (record && Date.now() >= (record.lockedUntil || record.expiresAt || 0)) {
+        attempts.delete(ip); record = null;
+    }
 
     if (record && record.locked) {
         const remaining = Math.ceil((record.lockedUntil - Date.now()) / 1000 / 60);
@@ -25,6 +28,7 @@ function loginRateLimit(req, res, next) {
             // 登入失敗
             const rec = attempts.get(ip) || { count: 0, locked: false };
             rec.count++;
+            rec.expiresAt = Date.now() + LOCK_DURATION;
             if (rec.count >= MAX_ATTEMPTS) {
                 rec.locked = true;
                 rec.lockedUntil = Date.now() + LOCK_DURATION;
@@ -42,7 +46,7 @@ function loginRateLimit(req, res, next) {
 }
 
 // 定期清理過期鎖定（每 5 分鐘）
-setInterval(() => {
+const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [ip, record] of attempts) {
         if (record.locked && now > record.lockedUntil) {
@@ -50,5 +54,6 @@ setInterval(() => {
         }
     }
 }, 5 * 60 * 1000);
+cleanupTimer.unref?.();
 
 module.exports = { loginRateLimit };

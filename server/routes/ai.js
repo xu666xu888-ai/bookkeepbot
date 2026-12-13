@@ -1,14 +1,29 @@
 /**
- * AI 智能解析路由 — 使用 Gemini API 解析自然語言記帳
+ * AI 智能解析路由 — 使用 DeepSeek API 解析自然語言記帳
  */
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { authMiddleware } = require('../middleware/auth');
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = 'gemini-2.0-flash';
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-v4-flash';
+const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
+
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasExplicitPlusAmount(sourceText, item, amount) {
+    if (!sourceText || !item || !Number.isFinite(Number(amount))) return false;
+
+    const normalizedAmount = String(Math.abs(Number(amount)));
+    const escapedItem = escapeRegExp(String(item).trim());
+    const escapedAmount = escapeRegExp(normalizedAmount);
+    const pattern = new RegExp(`${escapedItem}\\s*\\+\\s*${escapedAmount}(?!\\d)`);
+
+    return pattern.test(sourceText);
+}
 
 /**
  * POST /api/ai/parse
@@ -27,13 +42,13 @@ router.post('/parse', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: '輸入過長，請控制在 500 字以內' });
         }
 
-        if (!GEMINI_API_KEY) {
-            return res.status(500).json({ error: 'GEMINI_API_KEY 未設定' });
+        if (!DEEPSEEK_API_KEY) {
+            return res.status(500).json({ error: 'DEEPSEEK_API_KEY 未設定' });
         }
 
         // 取得現有帳戶和分類
-        const accounts = db.prepare('SELECT id, name FROM accounts').all();
-        const categories = db.prepare('SELECT id, name FROM categories').all();
+        const accounts = await db.listAccountNames();
+        const categories = await db.listCategories();
 
         // F-04: 使用本地時區避免跨日錯誤
         const now = new Date();
@@ -57,12 +72,14 @@ router.post('/parse', authMiddleware, async (req, res) => {
 - **支出（isIncome: false）**：薪水（發給員工）、獎金、房租、水電、進貨、採購、設備、維修、稅費、保險、廣告費等
 - **收入（isIncome: true）**：銷售收入、客戶付款、利息收入、退款收到、投資收益等
 - 若用戶明確標注「收入」或「進帳」，則為收入
+- 若品項後方直接出現「+金額」，例如「777公積金+293300」，加號代表增加，必須判定為收入（isIncome: true）
 - 若用戶明確標注「支出」或「付」，則為支出
 - 無法判斷時，預設為支出（isIncome: false）
 
 ## 解析規則
 1. **金額**：
    - 金額一律為正數，透過 isIncome 欄位區分收支方向。
+   - 「品項+金額」中的 + 不是分隔符，代表該品項收入/增加；例如「888公積金+664700」=> item: "888公積金", amount: 664700, isIncome: true。
    - 輸入中的「-」號可能是分隔符（如「薪水-187355」表示薪水 187355），請根據語境判斷。
    - 支援「萬」(10000)、「千」(1000) 等單位。
    - 運算：支援簡單運算如「午餐100+飲料50」可拆分為兩筆。建議拆分。
@@ -97,31 +114,31 @@ router.post('/parse', authMiddleware, async (req, res) => {
   ]
 }`;
 
-        const response = await fetch(GEMINI_URL, {
+        const response = await fetch(DEEPSEEK_URL, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${DEEPSEEK_API_KEY}`
+            },
             body: JSON.stringify({
-                contents: [{
-                    parts: [{ text: `${text}` }]
-                }],
-                systemInstruction: {
-                    parts: [{ text: systemPrompt }]
-                },
-                generationConfig: {
-                    temperature: 0.1,
-                    responseMimeType: 'application/json',
-                }
+                model: DEEPSEEK_MODEL,
+                messages: [
+                    { role: 'system', content: systemPrompt },
+                    { role: 'user', content: text }
+                ],
+                temperature: 0.1,
+                response_format: { type: 'json_object' }
             })
         });
 
         if (!response.ok) {
             const err = await response.text();
-            console.error('Gemini API error:', err);
+            console.error('DeepSeek API error:', err);
             return res.status(502).json({ error: 'AI 服務暫時無法使用' });
         }
 
         const data = await response.json();
-        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        const rawText = data.choices?.[0]?.message?.content;
 
         if (!rawText) {
             return res.status(502).json({ error: 'AI 回傳格式異常' });
@@ -135,14 +152,16 @@ router.post('/parse', authMiddleware, async (req, res) => {
             const matchedAccount = accounts.find(a => a.name === tx.account) || accounts[0];
             const matchedCategory = categories.find(c => c.name === tx.category);
 
+            const amount = Math.abs(tx.amount || 0);
+
             return {
                 item: tx.item || '',
-                amount: Math.abs(tx.amount || 0),
-                isIncome: tx.isIncome === true,
+                amount,
+                isIncome: tx.isIncome === true || hasExplicitPlusAmount(text, tx.item, amount),
                 account_id: matchedAccount?.id || '',
                 category_id: matchedCategory?.id || '',
                 date: tx.date || today,
-                time: tx.time || now,
+                time: tx.time || nowTime,
                 description: tx.description || '',
             };
         });

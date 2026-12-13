@@ -22,6 +22,8 @@ export default function Dashboard() {
     const [showSearch, setShowSearch] = useState(false);
     const [showAccounts, setShowAccounts] = useState(false);
     const [showCategories, setShowCategories] = useState(false);
+    const [isSaving, setIsSaving] = useState(false);
+    const [isDeleting, setIsDeleting] = useState(false);
 
     const fetchTransactions = useCallback(async (f = filters) => {
         try {
@@ -31,6 +33,7 @@ export default function Dashboard() {
             if (f.category_id) params.category_id = f.category_id;
             if (f.date_from) params.date_from = f.date_from;
             if (f.date_to) params.date_to = f.date_to;
+            params.limit = 500;
 
             const res = await api.getTransactions(params);
             setTransactions(res.data);
@@ -54,12 +57,18 @@ export default function Dashboard() {
     }, []);
 
     const handleDelete = async (id) => {
+        if (isDeleting) return;
         if (!confirm('確定要刪除這筆交易嗎？')) return;
+        setIsDeleting(true);
         try {
             await api.deleteTransaction(id);
-            fetchTransactions();
-            fetchAccounts();
-        } catch (err) { alert(err.message); }
+            await Promise.all([fetchTransactions(), fetchAccounts()]);
+        } catch (err) {
+            alert(err.message);
+            throw err;
+        } finally {
+            setIsDeleting(false);
+        }
     };
 
     const handleFilter = (f) => {
@@ -68,18 +77,27 @@ export default function Dashboard() {
         fetchTransactions(f);
     };
 
-    const handleSave = async (data) => {
+    const handleSave = async (data, options = {}) => {
+        if (isSaving) return;
+        setIsSaving(true);
         try {
             if (editingTx) {
                 await api.updateTransaction(editingTx.id, data);
             } else {
-                await api.createTransaction(data);
+                await api.createTransaction(data, options);
             }
-            setShowForm(false);
-            setEditingTx(null);
-            fetchTransactions();
-            fetchAccounts();
-        } catch (err) { alert(err.message); }
+            // 批次記帳時不可在第一筆成功後關閉表單，否則無法繼續處理其餘項目
+            if (!options.batch) {
+                setShowForm(false);
+                setEditingTx(null);
+            }
+            await Promise.all([fetchTransactions(), fetchAccounts()]);
+        } catch (err) {
+            if (!options.batch) alert(err.message);
+            throw err;
+        } finally {
+            setIsSaving(false);
+        }
     };
 
 

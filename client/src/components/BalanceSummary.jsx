@@ -53,7 +53,7 @@ export default function BalanceSummary({ accounts, transactions = [] }) {
                             >
                                 <p className="text-xs text-text-dim truncate">{a.name}</p>
                                 <p className={`text-base font-semibold mt-1 tabular-nums ${(a.balance || 0) >= 0 ? 'text-text' : 'text-expense'}`}>
-                                    ${Math.abs(a.balance || 0).toLocaleString()}
+                                    {(a.balance || 0) >= 0 ? '' : '-'}${Math.abs(a.balance || 0).toLocaleString()}
                                 </p>
                                 <div className="flex gap-3 mt-2 pt-2 border-t border-border">
                                     <p className="text-[10px] text-income tabular-nums">
