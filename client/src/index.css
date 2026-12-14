@@ -131,3 +131,45 @@ input[type="number"] {
 .safe-top {
   padding-top: env(safe-area-inset-top, 0);
 }
+
+/* Toast */
+@keyframes toast-in {
+  from {
+    transform: translateY(-12px);
+    opacity: 0;
+  }
+
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-toast-in {
+  animation: toast-in 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.toast {
+  background: #1c1c1e;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--color-text);
+}
+
+.toast-success {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.toast-error {
+  border-color: rgba(244, 63, 94, 0.55);
+  background: #2a1218;
+}
+
+@media (prefers-reduced-motion: reduce) {
+
+  .animate-slide-up,
+  .animate-fade-in,
+  .animate-scale-in,
+  .animate-toast-in {
+    animation: none;
+  }
+}

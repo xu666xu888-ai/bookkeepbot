@@ -1,13 +1,15 @@
 import { useState } from 'react';
 import { api } from '../api';
 import ActionSheet from './ActionSheet';
-import { createBatchItems, pendingIndices, withStatus, batchProgress } from '../batch';
+import { createBatch, removeBatchItem, toBatchPayload, batchTotals } from '../batch';
+import { formatMoney, localDateString, localTimeString } from '../ledgerView';
 
-export default function TransactionForm({ accounts, categories, transaction, onSave, onDelete, onClose }) {
-    const now = new Date();
+const UNCERTAIN_MESSAGE = '結果尚未確認（可能是網路問題）。請直接再按一次，系統不會重複記帳。';
+
+export default function TransactionForm({ accounts, categories, transaction, onSave, onSaveBatch, onDelete, onClose }) {
     // F-04: 使用本地時區避免跨日錯誤
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const todayStr = localDateString();
+    const timeStr = localTimeString();
 
     const [form, setForm] = useState({
         date: transaction?.date || todayStr,
@@ -23,7 +25,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
     // AI 智能輸入
     const [aiText, setAiText] = useState('');
     const [aiLoading, setAiLoading] = useState(false);
-    const [aiResults, setAiResults] = useState(null); // 多筆解析結果
+    const [batch, setBatch] = useState(null); // 多筆解析結果 { key, items }
     const [aiError, setAiError] = useState('');
 
     // Bottom Sheet 狀態
@@ -31,47 +33,63 @@ export default function TransactionForm({ accounts, categories, transaction, onS
     const [showCategorySheet, setShowCategorySheet] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState('');
+    // 「不確定是否已寫入」時鎖住內容，重試必須送出完全相同的資料與同一個 key，
+    // 伺服器才能辨識為同一筆而不重複記帳。
     const [uncertain, setUncertain] = useState(false);
-    // 同一筆草稿在「不確定是否成功」的重試中必須沿用同一個 key，
-    // 避免網路逾時後重送造成重複記帳。
     const [submitKey, setSubmitKey] = useState(() => crypto.randomUUID());
 
-    const update = (key, value) => { if (!uncertain && !isSubmitting) setForm(f => ({ ...f, [key]: value })); };
+    const locked = uncertain || isSubmitting;
+    const update = (key, value) => { if (!locked) setForm(f => ({ ...f, [key]: value })); };
 
-    const handleSubmit = async (e) => {
-        e.preventDefault();
-        if (isSubmitting || !form.item || !form.amount || !form.account_id) return;
-
-        let amount = Math.abs(parseFloat(form.amount));
+    /** 送出並依錯誤類型決定是否能換新 key：只有伺服器明確拒絕（4xx）才算確定失敗。 */
+    const submitWithKey = async (send, onDefinitiveFailure) => {
         setSubmitError('');
         setIsSubmitting(true);
         try {
-            await onSave({
-                date: form.date, time: form.time, item: form.item,
-                amount, type: form.type, description: form.description,
-                account_id: Number(form.account_id),
-                category_id: form.category_id ? Number(form.category_id) : null,
-            }, { idempotencyKey: submitKey });
-            // 成功（或伺服器明確重播）→ 下一筆使用新的 key
-            setSubmitKey(crypto.randomUUID());
+            await send();
             setUncertain(false);
         } catch (err) {
-            setSubmitError(err.message || '儲存失敗');
-            // 只有「已收到伺服器回應」才算確定失敗；網路錯誤保留同一 key 供重試
-            if (err.definitive) { setSubmitKey(crypto.randomUUID()); setUncertain(false); }
-            else { setUncertain(true); setSubmitError('結果尚未確認，請按儲存重試原本這筆資料'); }
+            if (err.definitive) {
+                setUncertain(false);
+                setSubmitError(err.message || '儲存失敗');
+                onDefinitiveFailure();
+            } else {
+                setUncertain(true);
+                setSubmitError(UNCERTAIN_MESSAGE);
+            }
         } finally {
             setIsSubmitting(false);
         }
     };
 
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        const amount = Math.abs(parseFloat(form.amount));
+        if (isSubmitting || !form.item.trim() || !form.account_id) return;
+        if (!Number.isFinite(amount) || amount <= 0) {
+            setSubmitError('請輸入大於 0 的金額');
+            return;
+        }
+
+        await submitWithKey(
+            () => onSave({
+                date: form.date, time: form.time, item: form.item.trim(),
+                amount, type: form.type, description: form.description,
+                account_id: Number(form.account_id),
+                category_id: form.category_id ? Number(form.category_id) : null,
+            }, { idempotencyKey: submitKey }),
+            () => setSubmitKey(crypto.randomUUID()),
+        );
+    };
+
     const handleAiParse = async (e) => {
         e?.preventDefault();
-        if (!aiText.trim() || uncertain || isSubmitting) return;
+        if (!aiText.trim() || locked) return;
 
         setAiLoading(true);
         setAiError('');
-        setAiResults(null);
+        setSubmitError('');
+        setBatch(null);
 
         try {
             const { transactions } = await api.aiParse(aiText.trim());
@@ -97,10 +115,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                 });
                 setAiText('');
             } else {
-                // 多筆：顯示預覽列表，每筆先配發穩定的 idempotency key
-                setAiResults(createBatchItems(transactions.map(tx => ({
-                    ...tx, date: tx.date || todayStr, time: tx.time || timeStr
-                }))));
+                setBatch(createBatch(transactions));
             }
         } catch (err) {
             setAiError(err.message || '解析失敗');
@@ -109,68 +124,52 @@ export default function TransactionForm({ accounts, categories, transaction, onS
         }
     };
 
+    // 整批原子寫入：全部成功或全部沒寫入
     const handleBatchSave = async () => {
-        if (isSubmitting || !aiResults) return;
+        if (isSubmitting || !batch || batch.items.length === 0) return;
+        const payload = toBatchPayload(batch.items, {
+            date: todayStr, time: timeStr, account_id: accounts[0]?.id,
+        });
+        await submitWithKey(
+            () => onSaveBatch(payload, { idempotencyKey: batch.key }),
+            () => setBatch(b => (b ? createBatch(b.items) : b)),
+        );
+    };
+
+    const handleRemoveBatchItem = (index) => {
+        if (locked || !batch) return;
+        const next = removeBatchItem(batch, index);
+        setBatch(next.items.length > 0 ? next : null);
+    };
+
+    const handleCancelBatch = () => {
+        if (isSubmitting) return;
+        setBatch(null);
+        setUncertain(false);
         setSubmitError('');
-        setIsSubmitting(true);
-
-        let items = aiResults;
-        // 只送尚未成功的索引；已成功的項目不重送
-        for (const i of pendingIndices(items)) {
-            const tx = items[i];
-            const amount = Math.abs(tx.amount);
-            try {
-                await onSave({
-                    date: tx.date || todayStr,
-                    time: tx.time || timeStr,
-                    item: tx.item,
-                    amount,
-                    type: tx.isIncome ? 'income' : 'expense',
-                    description: tx.description || '',
-                    account_id: Number(tx.account_id || accounts[0]?.id),
-                    category_id: tx.category_id ? Number(tx.category_id) : null,
-                }, { idempotencyKey: tx._key, batch: true });
-                items = withStatus(items, i, 'success');
-                setAiResults(items);
-            } catch (err) {
-                items = withStatus(items, i, 'error', err.message || '儲存失敗');
-                setAiResults(items);
-                setSubmitError('部分項目未儲存，已成功的項目不會重送；可再次點擊重試失敗項目');
-                setIsSubmitting(false);
-                return;
-            }
-        }
-
-        // 全數成功才關閉預覽
-        setAiResults(null);
-        setAiText('');
-        setIsSubmitting(false);
     };
 
     const handleBackdrop = (e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !isSubmitting) onClose();
     };
 
     const handleDelete = async () => {
-        if (isSubmitting) return;
-        if (transaction && onDelete) {
-            setSubmitError('');
-            setIsSubmitting(true);
-            try {
-                await onDelete(transaction.id);
-            } catch (err) {
-                setSubmitError(err.message || '刪除失敗');
-            } finally {
-                setIsSubmitting(false);
-            }
+        if (isSubmitting || !transaction || !onDelete) return;
+        setSubmitError('');
+        setIsSubmitting(true);
+        try {
+            await onDelete(transaction);
+        } catch (err) {
+            setSubmitError(err.message || '刪除失敗');
+        } finally {
+            setIsSubmitting(false);
         }
     };
 
-    // 找分類名稱
     const getCategoryName = (id) => categories.find(c => c.id === Number(id))?.name || '';
     const getAccountName = (id) => accounts.find(a => a.id === Number(id))?.name || '';
 
-    const { pending: batchPending, done: batchDone } = batchProgress(aiResults || []);
+    const totals = batchTotals(batch?.items || []);
 
     return (
         <div
@@ -189,7 +188,8 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                     <h2 className="font-semibold text-base">
                         {transaction ? '編輯交易' : '新增交易'}
                     </h2>
-                    <button onClick={onClose} className="text-text-dim hover:text-text p-1 text-sm">✕</button>
+                    <button onClick={onClose} disabled={isSubmitting} aria-label="關閉"
+                        className="w-9 h-9 flex items-center justify-center rounded-lg text-text-secondary hover:text-text disabled:opacity-30">✕</button>
                 </div>
 
                 {/* AI 智能輸入（僅新增模式） */}
@@ -200,8 +200,9 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 type="text"
                                 value={aiText}
                                 onChange={e => setAiText(e.target.value)}
-                                placeholder="✨ 試試「早餐 50」或「房租28000 電費2000」"
-                                disabled={aiLoading || uncertain || isSubmitting}
+                                placeholder="試試「早餐 50」或「房租28000 電費2000」"
+                                aria-label="用一句話記帳"
+                                disabled={aiLoading || locked}
                                 className="flex-1 bg-accent/5 border border-accent/20 rounded-xl px-4 py-3 text-sm
                                  placeholder:text-text-dim/40
                                  focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent-glow
@@ -209,7 +210,8 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                             />
                             <button
                                 type="submit"
-                                disabled={aiLoading || uncertain || isSubmitting || !aiText.trim()}
+                                disabled={aiLoading || locked || !aiText.trim()}
+                                aria-label="AI 解析"
                                 className="px-4 py-3 bg-accent text-white text-sm rounded-xl
                                  hover:bg-accent-hover active:scale-[0.98] transition-all
                                  disabled:opacity-50 flex-shrink-0"
@@ -225,42 +227,55 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                         )}
 
                         {/* 多筆解析預覽 */}
-                        {aiResults && (
-                            <div className="mt-3 glass rounded-xl p-3 space-y-2">
-                                <p className="text-xs text-text-dim">AI 解析出 {aiResults.length} 筆交易：</p>
-                                {aiResults.map((tx, i) => (
-                                    <div key={i} className="flex items-center justify-between py-1.5 border-b border-border last:border-0">
-                                        <div>
-                                            <p className="text-sm font-medium">{tx.item}</p>
-                                            <p className="text-[10px] text-text-dim">
-                                                {getCategoryName(tx.category_id) || '無分類'} · {getAccountName(tx.account_id)}
+                        {batch && (
+                            <div className="mt-3 glass rounded-xl p-3">
+                                <div className="flex items-baseline justify-between mb-1">
+                                    <p className="text-xs text-text-secondary">解析出 {batch.items.length} 筆，確認後一次儲存</p>
+                                    <p className="text-xs tabular-nums">
+                                        {totals.income > 0 && <span className="text-income">+${formatMoney(totals.income)}</span>}
+                                        {totals.income > 0 && totals.expense > 0 && <span className="text-text-dim mx-1">/</span>}
+                                        {totals.expense > 0 && <span className="text-expense">-${formatMoney(totals.expense)}</span>}
+                                    </p>
+                                </div>
+                                <ul className="divide-y divide-border">
+                                    {batch.items.map((tx, i) => (
+                                        <li key={i} className="flex items-center gap-2 py-2">
+                                            <div className="flex-1 min-w-0">
+                                                <p className="text-sm font-medium truncate">{tx.item}</p>
+                                                <p className="text-[11px] text-text-secondary truncate">
+                                                    {tx.date} · {getCategoryName(tx.category_id) || '無分類'} · {getAccountName(tx.account_id || accounts[0]?.id)}
+                                                </p>
+                                            </div>
+                                            <p className={`text-sm font-semibold tabular-nums flex-shrink-0 ${tx.isIncome ? 'text-income' : 'text-expense'}`}>
+                                                {tx.isIncome ? '+' : '-'}${formatMoney(tx.amount)}
                                             </p>
-                                            {tx._error && <p className="text-[10px] text-expense">{tx._error}</p>}
-                                        </div>
-                                        <div className="flex items-center gap-2">
-                                            {tx._status === 'success' && <span className="text-[10px] text-income">✓</span>}
-                                            {tx._status === 'error' && <span className="text-[10px] text-expense">✗</span>}
-                                            <p className={`text-sm font-semibold tabular-nums ${tx.isIncome ? 'text-income' : 'text-expense'}`}>
-                                                {tx.isIncome ? '+' : '-'}${Math.abs(tx.amount).toLocaleString()}
-                                            </p>
-                                        </div>
-                                    </div>
-                                ))}
-                                <div className="flex gap-2 pt-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRemoveBatchItem(i)}
+                                                disabled={locked}
+                                                aria-label={`移除 ${tx.item}`}
+                                                className="w-8 h-8 flex-shrink-0 flex items-center justify-center rounded-lg
+                                                 text-text-secondary hover:bg-surface-2 disabled:opacity-30"
+                                            >✕</button>
+                                        </li>
+                                    ))}
+                                </ul>
+                                {submitError && <p className="text-xs text-expense mt-2">{submitError}</p>}
+                                <div className="flex gap-2 pt-3">
                                     <button
-                                        onClick={() => setAiResults(null)}
+                                        type="button"
+                                        onClick={handleCancelBatch}
                                         disabled={isSubmitting}
-                                        className="flex-1 py-2 text-xs rounded-lg bg-surface-2 text-text-dim
+                                        className="flex-1 py-3 text-sm rounded-xl bg-surface-2 text-text-secondary
                                          active:scale-[0.98] transition-all disabled:opacity-50"
                                     >取消</button>
                                     <button
+                                        type="button"
                                         onClick={handleBatchSave}
                                         disabled={isSubmitting}
-                                        className="flex-1 py-2 text-xs rounded-lg bg-accent text-white
+                                        className="flex-[2] py-3 text-sm font-medium rounded-xl bg-accent text-white
                                          active:scale-[0.98] transition-all disabled:opacity-50"
-                                    >{batchDone > 0
-                                            ? `重試未完成 (${batchPending} 筆)`
-                                            : `全部儲存 (${aiResults.length} 筆)`}</button>
+                                    >{isSubmitting ? '儲存中…' : uncertain ? '重試儲存' : `全部儲存（${batch.items.length} 筆）`}</button>
                                 </div>
                             </div>
                         )}
@@ -268,18 +283,18 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                 )}
 
                 {/* 分隔線 */}
-                {!transaction && !aiResults && (
+                {!transaction && !batch && (
                     <div className="flex items-center gap-3 px-5 mb-3">
                         <div className="flex-1 h-px bg-border" />
-                        <span className="text-[10px] text-text-dim">或手動輸入</span>
+                        <span className="text-[11px] text-text-secondary">或手動輸入</span>
                         <div className="flex-1 h-px bg-border" />
                     </div>
                 )}
 
                 {/* 手動表單（多筆預覽時隱藏） */}
-                {!aiResults && (
+                {!batch && (
                     <form onSubmit={handleSubmit} className="px-5 pb-6 space-y-4">
-                        <fieldset disabled={isSubmitting || uncertain} className="contents">
+                        <fieldset disabled={locked} className="contents">
                         {/* 收入/支出 切換 */}
                         <div className="flex rounded-xl overflow-hidden bg-surface p-1 gap-1">
                             <button
@@ -303,7 +318,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                         {/* 品項 + 金額 */}
                         <div className="grid grid-cols-2 gap-3">
                             <div>
-                                <label className="text-xs text-text-dim mb-1.5 block">品項</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">品項</label>
                                 <input
                                     type="text" value={form.item}
                                     onChange={e => update('item', e.target.value)}
@@ -313,11 +328,11 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 />
                             </div>
                             <div>
-                                <label className="text-xs text-text-dim mb-1.5 block">金額</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">金額</label>
                                 <input
                                     type="number" value={form.amount}
                                     onChange={e => update('amount', e.target.value)}
-                                    placeholder="50" required min="0" step="0.01"
+                                    placeholder="50" required min="0" step="0.01" inputMode="decimal"
                                     className="w-full bg-surface border border-border rounded-xl px-4 py-3 text-sm
                                    focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent-glow transition-all"
                                 />
@@ -327,9 +342,9 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                         {/* 帳戶 + 分類 (改為 Bottom Sheet) */}
                         <div className="grid grid-cols-2 gap-3">
                             <div className="relative">
-                                <label className="text-xs text-text-dim mb-1.5 block">帳戶</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">帳戶</label>
                                 <div
-                                    onClick={() => { if (!uncertain && !isSubmitting) setShowAccountSheet(true); }}
+                                    onClick={() => { if (!locked) setShowAccountSheet(true); }}
                                     className="w-full bg-[#1c1c1e] text-white border border-border rounded-xl px-3 py-3 text-sm
                                        flex items-center justify-between active:scale-[0.98] transition-all cursor-pointer select-none"
                                 >
@@ -340,9 +355,9 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 </div>
                             </div>
                             <div className="relative">
-                                <label className="text-xs text-text-dim mb-1.5 block">分類</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">分類</label>
                                 <div
-                                    onClick={() => { if (!uncertain && !isSubmitting) setShowCategorySheet(true); }}
+                                    onClick={() => { if (!locked) setShowCategorySheet(true); }}
                                     className="w-full bg-[#1c1c1e] text-white border border-border rounded-xl px-3 py-3 text-sm
                                        flex items-center justify-between active:scale-[0.98] transition-all cursor-pointer select-none"
                                 >
@@ -357,7 +372,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                         {/* 日期 + 時間 */}
                         <div className="grid grid-cols-2 gap-3">
                             <div>
-                                <label className="text-xs text-text-dim mb-1.5 block">日期</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">日期</label>
                                 <input
                                     type="date" value={form.date}
                                     onChange={e => update('date', e.target.value)}
@@ -366,7 +381,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 />
                             </div>
                             <div>
-                                <label className="text-xs text-text-dim mb-1.5 block">時間</label>
+                                <label className="text-xs text-text-secondary mb-1.5 block">時間</label>
                                 <input
                                     type="time" value={form.time}
                                     onChange={e => update('time', e.target.value)}
@@ -378,7 +393,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
 
                         {/* 描述 */}
                         <div>
-                            <label className="text-xs text-text-dim mb-1.5 block">備註</label>
+                            <label className="text-xs text-text-secondary mb-1.5 block">備註</label>
                             <input
                                 type="text" value={form.description}
                                 onChange={e => update('description', e.target.value)}
@@ -403,7 +418,7 @@ export default function TransactionForm({ accounts, categories, transaction, onS
                                 disabled={isSubmitting}
                                 className="flex-1 py-3 bg-accent hover:bg-accent-hover text-white font-medium
                                rounded-xl transition-all active:scale-[0.98] disabled:opacity-50"
-                            >{isSubmitting ? '處理中...' : (transaction ? '更新' : '儲存')}</button>
+                            >{isSubmitting ? '處理中…' : uncertain ? '重試儲存' : (transaction ? '更新' : '儲存')}</button>
                         </div>
                         {submitError && <p className="text-xs text-expense">{submitError}</p>}
                     </form>

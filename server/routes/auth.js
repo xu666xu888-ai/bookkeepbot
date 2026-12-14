@@ -1,7 +1,8 @@
 const express = require('express');
 const { authenticator } = require('otplib');
-const { generateToken } = require('../middleware/auth');
-const { loginRateLimit } = require('../middleware/rateLimit');
+const crypto = require('crypto');
+const { generateToken, generatePreAuthToken, verifyPreAuthToken } = require('../middleware/auth');
+const { loginRateLimit, accessCodeRateLimit } = require('../middleware/rateLimit');
 const { validateInitData } = require('../middleware/telegram');
 const db = require('../db');
 
@@ -11,6 +12,14 @@ const TOTP_SECRET = process.env.ADMIN_TOTP_SECRET;
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const BOT_ACCESS_TOKEN = process.env.BOT_ACCESS_TOKEN;
 
+/** 固定時間比較存取碼，避免由回應時間推測內容。 */
+function accessCodeMatches(candidate) {
+    if (!BOT_ACCESS_TOKEN || typeof candidate !== 'string') return false;
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(BOT_ACCESS_TOKEN).digest();
+    return crypto.timingSafeEqual(a, b);
+}
+
 /**
  * POST /api/auth/telegram
  * Body: { initData, accessToken? }
@@ -19,9 +28,9 @@ const BOT_ACCESS_TOKEN = process.env.BOT_ACCESS_TOKEN;
  * 1. 驗證 initData 簽名（確認來自 Telegram）
  * 2. 查詢 bot_users 授權狀態
  * 3. 若帶 accessToken → 驗證並授權
- * 4. 回傳狀態：need_token / need_totp
+ * 4. 回傳狀態：need_token / need_totp（need_totp 會附帶短效 preAuth，TOTP 登入必須帶回）
  */
-router.post('/telegram', async (req, res) => {
+router.post('/telegram', accessCodeRateLimit, async (req, res) => {
     const { initData, accessToken } = req.body;
 
     if (!TELEGRAM_TOKEN) {
@@ -43,12 +52,13 @@ router.post('/telegram', async (req, res) => {
 
     // 無 initData 但有 accessToken → fallback 驗證（僅允許授權操作）
     if (!chatId && accessToken) {
-        if (!BOT_ACCESS_TOKEN || accessToken !== BOT_ACCESS_TOKEN) {
+        if (!accessCodeMatches(accessToken)) {
             return res.status(401).json({ error: '存取碼錯誤' });
         }
         // 授權成功，跳到 TOTP
         return res.json({
             status: 'need_totp',
+            preAuth: generatePreAuthToken(),
             user: { id: 0, first_name: '用戶' }
         });
     }
@@ -73,7 +83,7 @@ router.post('/telegram', async (req, res) => {
             return res.status(500).json({ error: 'BOT_ACCESS_TOKEN 未設定' });
         }
 
-        if (accessToken !== BOT_ACCESS_TOKEN) {
+        if (!accessCodeMatches(accessToken)) {
             return res.status(401).json({ error: '存取碼錯誤' });
         }
 
@@ -96,19 +106,27 @@ router.post('/telegram', async (req, res) => {
     // 已授權，需要 TOTP
     return res.json({
         status: 'need_totp',
+        preAuth: generatePreAuthToken(),
         user: { id: user.id, first_name: user.first_name }
     });
 });
 
 /**
  * POST /api/auth/login
- * Body: { code: "123456" }
+ * Body: { code: "123456", preAuth }
+ *
+ * preAuth 由 /api/auth/telegram 簽發，證明已通過 Telegram 授權或存取碼關卡。
+ * 先檢查 preAuth 再檢查驗證碼，未通過前一關時不洩漏驗證碼是否正確。
  */
 router.post('/login', loginRateLimit, (req, res) => {
-    const { code } = req.body;
+    const { code, preAuth } = req.body || {};
 
-    if (!code || code.length !== 6) {
+    if (typeof code !== 'string' || code.length !== 6) {
         return res.status(400).json({ error: '請輸入 6 位數驗證碼' });
+    }
+
+    if (!verifyPreAuthToken(preAuth)) {
+        return res.status(401).json({ error: '請先完成存取驗證', code: 'need_access' });
     }
 
     if (!TOTP_SECRET) {

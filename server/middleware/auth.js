@@ -7,6 +7,8 @@ if (!JWT_SECRET) {
     process.exit(1);
 }
 const JWT_EXPIRY = '15m'; // 15 分鐘過期
+const PRE_AUTH_EXPIRY = '10m';
+const PRE_AUTH_PURPOSE = 'totp';
 
 /**
  * JWT 驗證中間件
@@ -24,6 +26,10 @@ function authMiddleware(req, res, next) {
 
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
+        // 預先驗證用的短效 token 不能當作登入憑證
+        if (decoded.role !== 'admin') {
+            return res.status(401).json({ error: 'Token 已過期或無效，請重新登入' });
+        }
         req.user = decoded;
 
         // 滑動視窗：每次請求發送新的 Token
@@ -43,4 +49,20 @@ function generateToken() {
     return jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
 }
 
-module.exports = { authMiddleware, generateToken };
+/**
+ * 產生「已通過 Telegram / 存取碼關卡」的短效憑證，只能用來換取 TOTP 登入。
+ */
+function generatePreAuthToken() {
+    return jwt.sign({ purpose: PRE_AUTH_PURPOSE }, JWT_SECRET, { expiresIn: PRE_AUTH_EXPIRY });
+}
+
+function verifyPreAuthToken(token) {
+    if (!token || typeof token !== 'string') return false;
+    try {
+        return jwt.verify(token, JWT_SECRET).purpose === PRE_AUTH_PURPOSE;
+    } catch {
+        return false;
+    }
+}
+
+module.exports = { authMiddleware, generateToken, generatePreAuthToken, verifyPreAuthToken };

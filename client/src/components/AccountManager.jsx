@@ -1,35 +1,54 @@
 import { useState } from 'react';
 import { api } from '../api';
+import { useFeedback } from './Feedback';
+import { formatSigned } from '../ledgerView';
 
 export default function AccountManager({ accounts, onUpdate, onClose }) {
     const [newName, setNewName] = useState('');
     const [editingId, setEditingId] = useState(null);
     const [editName, setEditName] = useState('');
+    const [busy, setBusy] = useState(false);
+    const { toast, confirm } = useFeedback();
+
+    const run = async (action) => {
+        if (busy) return;
+        setBusy(true);
+        try { await action(); }
+        catch (err) { toast(err.message || '操作失敗', 'error'); }
+        finally { setBusy(false); }
+    };
 
     const handleCreate = async () => {
         if (!newName.trim()) return;
-        try {
+        await run(async () => {
             await api.createAccount(newName.trim());
             setNewName('');
             onUpdate();
-        } catch (err) { alert(err.message); }
+        });
     };
 
     const handleUpdate = async (id) => {
         if (!editName.trim()) return;
-        try {
+        await run(async () => {
             await api.updateAccount(id, editName.trim());
             setEditingId(null);
             onUpdate();
-        } catch (err) { alert(err.message); }
+        });
     };
 
-    const handleDelete = async (id) => {
-        if (!confirm('確定要刪除此帳戶？')) return;
-        try {
-            await api.deleteAccount(id);
+    const handleDelete = async (account) => {
+        const ok = await confirm({
+            title: `刪除帳戶「${account.name}」？`,
+            message: '仍有交易的帳戶無法刪除。',
+            confirmLabel: '刪除',
+            danger: true,
+        });
+        if (!ok) return;
+        await run(async () => {
+            await api.deleteAccount(account.id);
+            toast('已刪除帳戶', 'success');
             onUpdate();
-        } catch (err) { alert(err.message); }
+        });
     };
 
     const handleBackdrop = (e) => {
@@ -48,7 +67,7 @@ export default function AccountManager({ accounts, onUpdate, onClose }) {
                 </div>
 
                 <div className="flex items-center justify-between px-5 pb-3">
-                    <h2 className="font-semibold text-base">🏦 帳戶管理</h2>
+                    <h2 className="font-semibold text-base">帳戶管理</h2>
                     <button onClick={onClose} className="text-text-dim hover:text-text text-sm p-1">✕</button>
                 </div>
 
@@ -66,8 +85,9 @@ export default function AccountManager({ accounts, onUpdate, onClose }) {
                         />
                         <button
                             onClick={handleCreate}
+                            disabled={busy || !newName.trim()}
                             className="px-4 py-3 bg-accent text-white text-sm rounded-xl
-                             hover:bg-accent-hover active:scale-[0.98] transition-all"
+                             hover:bg-accent-hover active:scale-[0.98] transition-all disabled:opacity-50"
                         >
                             新增
                         </button>
@@ -97,15 +117,17 @@ export default function AccountManager({ accounts, onUpdate, onClose }) {
                                     <>
                                         <span className="flex-1 text-sm font-medium">{a.name}</span>
                                         <span className="text-xs text-text-dim tabular-nums">
-                                            {(a.balance || 0) >= 0 ? '' : '-'}${Math.abs(a.balance || 0).toLocaleString()}
+                                            {formatSigned(a.balance)}
                                         </span>
                                         <button
+                                            aria-label={`重新命名 ${a.name}`}
                                             onClick={() => { setEditingId(a.id); setEditName(a.name); }}
                                             className="w-8 h-8 flex items-center justify-center rounded-lg
                                              text-text-dim hover:bg-surface-2 text-xs transition-all"
                                         >✏️</button>
                                         <button
-                                            onClick={() => handleDelete(a.id)}
+                                            aria-label={`刪除 ${a.name}`}
+                                            onClick={() => handleDelete(a)}
                                             className="w-8 h-8 flex items-center justify-center rounded-lg
                                              text-text-dim hover:bg-expense-bg hover:text-expense text-xs transition-all"
                                         >🗑️</button>

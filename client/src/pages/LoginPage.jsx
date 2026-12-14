@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { api, setToken } from '../api';
 
-export default function LoginPage({ onSuccess, telegramUser }) {
+export default function LoginPage({ onSuccess, onNeedAccess, telegramUser, preAuth }) {
     const [code, setCode] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
@@ -11,18 +11,26 @@ export default function LoginPage({ onSuccess, telegramUser }) {
         inputRef.current?.focus();
     }, []);
 
+    // 輸入滿 6 位數字就自動送出（頁面沒有送出按鈕，手機鍵盤不一定有 Enter）
+    useEffect(() => {
+        if (/^\d{6}$/.test(code) && !loading) handleSubmit();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [code]);
+
     const handleSubmit = async (e) => {
         e?.preventDefault();
-        if (!code.trim()) return;
+        if (!code.trim() || loading) return;
 
         setLoading(true);
         setError('');
 
         try {
-            const { token } = await api.login(code.trim());
+            const { token } = await api.login(code.trim(), preAuth);
             setToken(token);
             onSuccess();
         } catch (err) {
+            // 存取驗證憑證過期 → 回到上一關重新取得
+            if (err.code === 'need_access') { onNeedAccess?.(); return; }
             setError(err.message);
             setCode('');
             inputRef.current?.focus();
@@ -49,9 +57,12 @@ export default function LoginPage({ onSuccess, telegramUser }) {
                     <input
                         ref={inputRef}
                         type="password"
-                        autoComplete="off"
+                        inputMode="numeric"
+                        maxLength={6}
+                        aria-label="Verification code"
+                        autoComplete="one-time-code"
                         value={code}
-                        onChange={e => setCode(e.target.value)}
+                        onChange={e => setCode(e.target.value.replace(/\D/g, ''))}
                         disabled={loading}
                         className="w-full bg-surface-2 border border-border rounded-xl px-4 py-4
                        text-center text-lg

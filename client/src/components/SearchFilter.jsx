@@ -1,11 +1,12 @@
 import { useState } from 'react';
 
-export default function SearchFilter({ accounts, categories, onFilter, onClose }) {
-    const [search, setSearch] = useState('');
-    const [accountId, setAccountId] = useState('');
-    const [categoryId, setCategoryId] = useState('');
-    const [dateFrom, setDateFrom] = useState('');
-    const [dateTo, setDateTo] = useState('');
+export default function SearchFilter({ accounts, categories, initial = {}, onFilter, onClose }) {
+    // 重新開啟時帶回目前已套用的條件
+    const [search, setSearch] = useState(initial.search || '');
+    const [accountId, setAccountId] = useState(initial.account_id || '');
+    const [categoryId, setCategoryId] = useState(initial.category_id || '');
+    const [dateFrom, setDateFrom] = useState(initial.date_from || '');
+    const [dateTo, setDateTo] = useState(initial.date_to || '');
 
     const apply = () => {
         const f = {
@@ -49,7 +50,7 @@ export default function SearchFilter({ accounts, categories, onFilter, onClose }
                 <div className="px-5 pb-6 space-y-4">
                     {/* 搜尋 */}
                     <div>
-                        <label className="text-xs text-text-dim mb-1.5 block">關鍵字</label>
+                        <label className="text-xs text-text-secondary mb-1.5 block">關鍵字</label>
                         <input
                             type="text"
                             placeholder="搜尋品項或描述..."
@@ -64,7 +65,7 @@ export default function SearchFilter({ accounts, categories, onFilter, onClose }
                     {/* 帳戶 + 分類 */}
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs text-text-dim mb-1.5 block">帳戶</label>
+                            <label className="text-xs text-text-secondary mb-1.5 block">帳戶</label>
                             <select
                                 value={accountId}
                                 onChange={e => setAccountId(e.target.value)}
@@ -76,7 +77,7 @@ export default function SearchFilter({ accounts, categories, onFilter, onClose }
                             </select>
                         </div>
                         <div>
-                            <label className="text-xs text-text-dim mb-1.5 block">分類</label>
+                            <label className="text-xs text-text-secondary mb-1.5 block">分類</label>
                             <select
                                 value={categoryId}
                                 onChange={e => setCategoryId(e.target.value)}
@@ -92,7 +93,7 @@ export default function SearchFilter({ accounts, categories, onFilter, onClose }
                     {/* 日期 */}
                     <div className="grid grid-cols-2 gap-3">
                         <div>
-                            <label className="text-xs text-text-dim mb-1.5 block">起始</label>
+                            <label className="text-xs text-text-secondary mb-1.5 block">起始</label>
                             <input
                                 type="date"
                                 value={dateFrom}
@@ -102,7 +103,7 @@ export default function SearchFilter({ accounts, categories, onFilter, onClose }
                             />
                         </div>
                         <div>
-                            <label className="text-xs text-text-dim mb-1.5 block">結束</label>
+                            <label className="text-xs text-text-secondary mb-1.5 block">結束</label>
                             <input
                                 type="date"
                                 value={dateTo}
