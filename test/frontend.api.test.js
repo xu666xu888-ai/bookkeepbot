@@ -78,3 +78,42 @@ test('successful create returns the parsed body', async () => {
     const body = await api.createTransaction({ item: '早餐' }, { idempotencyKey: 'key-cccccccc' });
     assert.equal(body.id, 42);
 });
+
+test('a rejected login keeps the page and surfaces the server message and code', async () => {
+    const { setToken, getToken } = await import('../client/src/api.js');
+    let reloads = 0;
+    global.window.location.reload = () => { reloads++; };
+    setToken(null);
+
+    global.__nextResponse = jsonResponse(401, { error: '請先完成存取驗證', code: 'need_access' });
+    await assert.rejects(() => api.login('123456', 'stale'), (err) => {
+        assert.equal(err.message, '請先完成存取驗證');
+        assert.equal(err.code, 'need_access');
+        return true;
+    });
+    assert.equal(reloads, 0);
+    assert.equal(getToken(), null);
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { code: '123456', preAuth: 'stale' });
+});
+
+test('an expired session on a data request logs out and reloads', async () => {
+    const { setToken, getToken } = await import('../client/src/api.js');
+    let reloads = 0;
+    global.window.location.reload = () => { reloads++; };
+    setToken('expired-session');
+
+    global.__nextResponse = jsonResponse(401, { error: 'Token 已過期或無效，請重新登入' });
+    await assert.rejects(() => api.getAccounts());
+    assert.equal(reloads, 1);
+    assert.equal(getToken(), null);
+});
+
+test('batch create sends one request with one idempotency key', async () => {
+    calls.length = 0;
+    global.__nextResponse = jsonResponse(201, { data: [{ id: 1 }, { id: 2 }] });
+    const res = await api.createTransactionsBatch([{ item: 'a' }, { item: 'b' }], { idempotencyKey: 'batch-key-0001' });
+    assert.equal(res.data.length, 2);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].headers['Idempotency-Key'], 'batch-key-0001');
+    assert.deepEqual(JSON.parse(calls[0].body), { transactions: [{ item: 'a' }, { item: 'b' }] });
+});

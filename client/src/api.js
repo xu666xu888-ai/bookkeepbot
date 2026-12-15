@@ -50,8 +50,9 @@ async function request(path, options = {}) {
         setToken(newToken);
     }
 
-    // 401 → 登出
-    if (res.status === 401) {
+    // 401 → 登出。只在「帶著登入 token 的請求被拒」時才登出重載；
+    // 登入流程本身的 401（驗證碼或存取碼錯誤）要把訊息留在畫面上。
+    if (res.status === 401 && token && !path.startsWith('/api/auth/')) {
         setToken(null);
         window.location.reload();
         throw new Error('未授權');
@@ -67,6 +68,7 @@ async function request(path, options = {}) {
             : (typeof payload === 'string' && payload.trim() ? payload.trim() : `請求失敗 (${res.status})`);
         const error = new Error(message);
         error.status = res.status;
+        if (isJson && payload.code) error.code = payload.code;
         // 5xx 可能發生在 commit 後，必須保留原 key。
         // 網路層錯誤不會有此標記，呼叫端必須沿用同一個 key 重試。
         error.definitive = res.status >= 400 && res.status < 500;
@@ -78,9 +80,9 @@ async function request(path, options = {}) {
 
 // === Auth ===
 export const api = {
-    login: (code) => request('/api/auth/login', {
+    login: (code, preAuth) => request('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ code })
+        body: JSON.stringify({ code, preAuth })
     }),
 
     telegramAuth: (initData, accessToken) => request('/api/auth/telegram', {
@@ -96,6 +98,11 @@ export const api = {
     createTransaction: (data, options = {}) => request('/api/transactions', {
         method: 'POST',
         body: JSON.stringify(data),
+        idempotencyKey: options.idempotencyKey,
+    }),
+    createTransactionsBatch: (transactions, options = {}) => request('/api/transactions/batch', {
+        method: 'POST',
+        body: JSON.stringify({ transactions }),
         idempotencyKey: options.idempotencyKey,
     }),
     updateTransaction: (id, data) => request(`/api/transactions/${id}`, {

@@ -31,6 +31,9 @@ const {
 
 assertFirestoreConfig();
 
+// 單一 Firestore transaction 的寫入上限為 500，保留餘裕給序號與冪等紀錄。
+const MAX_BATCH_SIZE = 50;
+
 function toAccount(data) {
     return {
         id: Number(data.id),
@@ -310,10 +313,100 @@ function createStore({ firestore }) {
     async function deleteTransaction(id) {
         const numId = Number(id);
         const ref = transactionsCol().doc(String(numId));
-        const doc = await ref.get();
-        if (!doc.exists) throw new NotFoundError('交易記錄不存在');
-        await ref.delete();
+        await firestore.runTransaction(async (tx) => {
+            const doc = await tx.get(ref);
+            if (!doc.exists) throw new NotFoundError('交易記錄不存在');
+            tx.delete(ref);
+        });
         return true;
+    }
+
+    /**
+     * 原子性批次建立：全部成功或全部不寫入，整批共用一個 idempotency key。
+     * 回傳 { replay, rows } 或重播結果。
+     */
+    async function createTransactionsBatch(payloads, options = {}) {
+        const { idempotencyKey = null, method = 'POST', path = '/api/transactions/batch' } = options;
+        if (!Array.isArray(payloads) || payloads.length === 0) throw new ValidationError('批次內容不可為空');
+        if (payloads.length > MAX_BATCH_SIZE) throw new ValidationError(`單次批次最多 ${MAX_BATCH_SIZE} 筆`);
+
+        const requestHash = sha256Hex(payloads.map(hashPayload).join('\n'));
+        const idemRef = idempotencyKey
+            ? idempotencyCol().doc(idempotencyDocId(method, path, idempotencyKey))
+            : null;
+
+        let result = null;
+        await firestore.runTransaction(async (tx) => {
+            if (idemRef) {
+                const idemDoc = await tx.get(idemRef);
+                if (idemDoc.exists) {
+                    result = replayResult(idemDoc.data(), requestHash);
+                    return;
+                }
+            }
+
+            const accountIds = [...new Set(payloads.map(p => Number(p.account_id)))];
+            const categoryIds = [...new Set(payloads
+                .filter(p => p.category_id !== null && p.category_id !== undefined)
+                .map(p => Number(p.category_id)))];
+
+            const accounts = new Map();
+            for (const id of accountIds) {
+                const doc = await tx.get(accountsCol().doc(String(id)));
+                if (!doc.exists) throw new ValidationError('帳戶不存在');
+                accounts.set(id, toAccount(doc.data()));
+            }
+            const categories = new Map();
+            for (const id of categoryIds) {
+                const doc = await tx.get(categoriesCol().doc(String(id)));
+                if (!doc.exists) throw new ValidationError('分類不存在');
+                categories.set(id, toCategory(doc.data()));
+            }
+
+            const seqDoc = await tx.get(sequencesRef());
+            let nextId = nextSeq(seqDoc.data(), 'transactions');
+            const createdAt = localDateTimeString();
+
+            const rows = payloads.map(payload => {
+                const categoryId = payload.category_id === null || payload.category_id === undefined
+                    ? null : Number(payload.category_id);
+                const row = {
+                    id: nextId++,
+                    date: String(payload.date),
+                    time: String(payload.time),
+                    item: String(payload.item),
+                    amount: Number(payload.amount),
+                    type: payload.type || 'expense',
+                    description: payload.description === undefined || payload.description === null ? '' : String(payload.description),
+                    account_id: Number(payload.account_id),
+                    category_id: categoryId,
+                    created_at: createdAt,
+                };
+                tx.set(transactionsCol().doc(String(row.id)), row);
+                return joinTransaction(row, accounts.get(row.account_id),
+                    categoryId === null ? null : categories.get(categoryId));
+            });
+
+            tx.set(sequencesRef(), { transactions: nextId - 1 }, { merge: true });
+
+            if (idemRef) {
+                tx.set(idemRef, {
+                    key: idempotencyKey,
+                    method,
+                    path,
+                    status_code: 201,
+                    response_body: JSON.stringify({ data: rows }),
+                    request_hash: requestHash,
+                    created_at: createdAt,
+                });
+            }
+            result = { replay: false, rows };
+        });
+
+        if (result && !result.replay) {
+            cleanupExpiredIdempotency().catch(() => { /* 清理失敗不影響財務寫入 */ });
+        }
+        return result;
     }
 
     // ---------- Accounts ----------
@@ -597,6 +690,7 @@ function createStore({ firestore }) {
         createTransaction,
         updateTransaction,
         deleteTransaction,
+        createTransactionsBatch,
         listAccounts,
         listAccountNames,
         createAccount,
@@ -626,4 +720,5 @@ module.exports = {
     nameDocId,
     hashPayload,
     assertFirestoreConfig,
+    MAX_BATCH_SIZE,
 };

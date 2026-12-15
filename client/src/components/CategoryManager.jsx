@@ -1,24 +1,42 @@
 import { useState } from 'react';
 import { api } from '../api';
+import { useFeedback } from './Feedback';
 
 export default function CategoryManager({ categories, onUpdate, onClose }) {
     const [newName, setNewName] = useState('');
+    const [busy, setBusy] = useState(false);
+    const { toast, confirm } = useFeedback();
+
+    const run = async (action) => {
+        if (busy) return;
+        setBusy(true);
+        try { await action(); }
+        catch (err) { toast(err.message || '操作失敗', 'error'); }
+        finally { setBusy(false); }
+    };
 
     const handleCreate = async () => {
         if (!newName.trim()) return;
-        try {
+        await run(async () => {
             await api.createCategory(newName.trim());
             setNewName('');
             onUpdate();
-        } catch (err) { alert(err.message); }
+        });
     };
 
-    const handleDelete = async (id) => {
-        if (!confirm('確定要刪除此分類？\n（關聯交易的分類將被清除）')) return;
-        try {
-            await api.deleteCategory(id);
+    const handleDelete = async (category) => {
+        const ok = await confirm({
+            title: `刪除分類「${category.name}」？`,
+            message: '使用這個分類的交易會保留，但分類會被清空。',
+            confirmLabel: '刪除',
+            danger: true,
+        });
+        if (!ok) return;
+        await run(async () => {
+            await api.deleteCategory(category.id);
+            toast('已刪除分類', 'success');
             onUpdate();
-        } catch (err) { alert(err.message); }
+        });
     };
 
     const handleBackdrop = (e) => {
@@ -37,7 +55,7 @@ export default function CategoryManager({ categories, onUpdate, onClose }) {
                 </div>
 
                 <div className="flex items-center justify-between px-5 pb-3">
-                    <h2 className="font-semibold text-base">📂 分類管理</h2>
+                    <h2 className="font-semibold text-base">分類管理</h2>
                     <button onClick={onClose} className="text-text-dim hover:text-text text-sm p-1">✕</button>
                 </div>
 
@@ -55,8 +73,9 @@ export default function CategoryManager({ categories, onUpdate, onClose }) {
                         />
                         <button
                             onClick={handleCreate}
+                            disabled={busy || !newName.trim()}
                             className="px-4 py-3 bg-accent text-white text-sm rounded-xl
-                             hover:bg-accent-hover active:scale-[0.98] transition-all"
+                             hover:bg-accent-hover active:scale-[0.98] transition-all disabled:opacity-50"
                         >
                             新增
                         </button>
@@ -72,8 +91,9 @@ export default function CategoryManager({ categories, onUpdate, onClose }) {
                             >
                                 {c.name}
                                 <button
-                                    onClick={() => handleDelete(c.id)}
-                                    className="text-text-dim/50 hover:text-expense transition-colors text-xs"
+                                    aria-label={`刪除 ${c.name}`}
+                                    onClick={() => handleDelete(c)}
+                                    className="text-text-secondary hover:text-expense transition-colors text-xs"
                                 >✕</button>
                             </span>
                         ))}

@@ -48,6 +48,8 @@ export default function TelegramGate({ status, user, onAuthorized, error: parent
                             type="password"
                             autoComplete="off"
                             placeholder="Code"
+                            aria-label="Access code"
+                            autoFocus
                             value={token}
                             onChange={e => setToken(e.target.value)}
                             disabled={loading}

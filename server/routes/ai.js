@@ -9,6 +9,20 @@ const { authMiddleware } = require('../middleware/auth');
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-v4-flash';
 const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
+const DEEPSEEK_TIMEOUT_MS = 25000;
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^\d{2}:\d{2}$/;
+
+/** 模型偶爾會把 JSON 包在 code fence 或前後加說明文字；盡量取出物件本體。 */
+function parseModelJson(rawText) {
+    const text = String(rawText).trim();
+    try { return JSON.parse(text); } catch { /* fall through */ }
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start === -1 || end <= start) return null;
+    try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+}
 
 function escapeRegExp(value) {
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -47,8 +61,13 @@ router.post('/parse', authMiddleware, async (req, res) => {
         }
 
         // 取得現有帳戶和分類
-        const accounts = await db.listAccountNames();
-        const categories = await db.listCategories();
+        const [accounts, categories] = await Promise.all([
+            db.listAccountNames(),
+            db.listCategories(),
+        ]);
+        if (accounts.length === 0) {
+            return res.status(400).json({ error: '請先建立至少一個帳戶' });
+        }
 
         // F-04: 使用本地時區避免跨日錯誤
         const now = new Date();
@@ -114,57 +133,64 @@ router.post('/parse', authMiddleware, async (req, res) => {
   ]
 }`;
 
-        const response = await fetch(DEEPSEEK_URL, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${DEEPSEEK_API_KEY}`
-            },
-            body: JSON.stringify({
-                model: DEEPSEEK_MODEL,
-                messages: [
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: text }
-                ],
-                temperature: 0.1,
-                response_format: { type: 'json_object' }
-            })
-        });
+        let response;
+        try {
+            response = await fetch(DEEPSEEK_URL, {
+                signal: AbortSignal.timeout(DEEPSEEK_TIMEOUT_MS),
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${DEEPSEEK_API_KEY}`
+                },
+                body: JSON.stringify({
+                    model: DEEPSEEK_MODEL,
+                    messages: [
+                        { role: 'system', content: systemPrompt },
+                        { role: 'user', content: text }
+                    ],
+                    temperature: 0.1,
+                    response_format: { type: 'json_object' }
+                })
+            });
+        } catch (err) {
+            const timedOut = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
+            console.error('DeepSeek API request failed:', err && err.name);
+            return res.status(timedOut ? 504 : 502).json({
+                error: timedOut ? 'AI 回應逾時，請重試或改用手動輸入' : 'AI 服務暫時無法使用'
+            });
+        }
 
         if (!response.ok) {
-            const err = await response.text();
-            console.error('DeepSeek API error:', err);
+            console.error('DeepSeek API error: HTTP', response.status);
             return res.status(502).json({ error: 'AI 服務暫時無法使用' });
         }
 
-        const data = await response.json();
-        const rawText = data.choices?.[0]?.message?.content;
+        const data = await response.json().catch(() => null);
+        const rawText = data?.choices?.[0]?.message?.content;
+        const parsed = rawText ? parseModelJson(rawText) : null;
 
-        if (!rawText) {
-            return res.status(502).json({ error: 'AI 回傳格式異常' });
+        if (!parsed || !Array.isArray(parsed.transactions)) {
+            return res.status(502).json({ error: 'AI 回傳格式異常，請重試' });
         }
 
-        // 解析 JSON
-        const parsed = JSON.parse(rawText);
-
         // 匹配帳戶和分類 ID
-        const result = (parsed.transactions || []).map(tx => {
+        const result = parsed.transactions.filter(tx => tx && typeof tx === 'object').map(tx => {
             const matchedAccount = accounts.find(a => a.name === tx.account) || accounts[0];
             const matchedCategory = categories.find(c => c.name === tx.category);
 
-            const amount = Math.abs(tx.amount || 0);
+            const amount = Math.abs(Number(tx.amount)) || 0;
 
             return {
-                item: tx.item || '',
+                item: String(tx.item || '').trim(),
                 amount,
                 isIncome: tx.isIncome === true || hasExplicitPlusAmount(text, tx.item, amount),
                 account_id: matchedAccount?.id || '',
                 category_id: matchedCategory?.id || '',
-                date: tx.date || today,
-                time: tx.time || nowTime,
-                description: tx.description || '',
+                date: DATE_RE.test(tx.date) ? tx.date : today,
+                time: TIME_RE.test(tx.time) ? tx.time : nowTime,
+                description: String(tx.description || ''),
             };
-        });
+        }).filter(tx => tx.item && tx.amount > 0).slice(0, db.MAX_BATCH_SIZE);
 
         res.json({ transactions: result });
 
@@ -175,3 +201,4 @@ router.post('/parse', authMiddleware, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.parseModelJson = parseModelJson;
